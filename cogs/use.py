@@ -119,24 +119,18 @@ def _total_self_heat(
 def _apply_hp_to_npc(
     guild_id: int, channel_id: int,
     slug: str, damage: int,
-) -> tuple[int, int, int, bool]:
+) -> tuple[int, int, int, bool, StructureResult | None]:
     """
-    Subtract damage from an NPC's HP. Returns (old_hp, new_hp, max_hp, killed).
+    Subtract damage from an NPC's HP.
+    Returns (old_hp, new_hp, max_hp, killed, structure_result).
+
+    Delegates to the encounter cog's helper so a hit on an enemy rolls structure
+    checks exactly like !npc hp and NPC attacks do: at 0 HP the enemy loses a
+    structure, HP resets, overflow carries over, and its last structure
+    destroys it. The caller posts the structure-check embed.
     """
-    import utils.npc_storage as npc_storage
-    enemy = npc_storage.get_enemy(guild_id, channel_id, slug)
-    if enemy is None:
-        return 0, 0, 0, False
-    s = enemy.stats
-    old_hp = s.current_hp
-    new_hp = max(0, old_hp - damage)
-    killed = new_hp == 0 and s.current_structure <= 1
-    npc_storage.update_enemy_vitals(
-        guild_id, channel_id, slug,
-        hp=new_hp,
-        is_dead=killed if killed else None,
-    )
-    return old_hp, new_hp, s.hp, killed
+    from cogs.encounter import _npc_apply_hp  # lazy import avoids a cycle
+    return _npc_apply_hp(guild_id, channel_id, slug, damage)
 
 
 def _apply_heat_to_npc(
@@ -161,25 +155,47 @@ def _apply_heat_to_npc(
 
 def _apply_hp_to_player(
     guild_id: int, user_id: int, damage: int,
-) -> tuple[int, int, int]:
+) -> tuple[int, int, int, StructureResult | None, object]:
     """
-    Subtract damage from a player's mech HP. Returns (old_hp, new_hp, max_hp).
-    Triggers structure check if HP hits 0 (stores result but doesn't post embed).
+    Subtract damage from a player's mech HP.
+    Returns (old_hp, new_hp, max_hp, structure_result, mech).
+
+    When the damage takes HP to 0 and the mech has structure left, a structure
+    check is rolled and saved: structure drops by 1, HP resets to max, and any
+    damage past 0 carries onto the new HP bar. The caller posts the
+    structure-check embed.
     """
     raw = storage.load_raw(guild_id, user_id)
     if raw is None:
-        return 0, 0, 0
+        return 0, 0, 0, None, None
     char = storage.load(guild_id, user_id)
     if char is None or char.active_mech is None:
-        return 0, 0, 0
+        return 0, 0, 0, None, None
+    mech = char.active_mech
     data = _json.loads(raw)
-    ms = char.active_mech.stats
+    ms = mech.stats
     cur = data["data"]["mechs"][0]["stats"]["current"]
     old_hp = cur.get("hp", ms.hp)
-    new_hp = max(0, old_hp - damage)
-    cur["hp"] = new_hp
+    raw_new_hp = old_hp - damage          # may go negative: that is the overflow
+    overflow = max(0, -raw_new_hp)
+
+    structure_result = None
+    if raw_new_hp <= 0 and cur.get("structure", ms.structure) > 0:
+        structure_result = roll_structure_check(
+            structure_before=cur.get("structure", ms.structure),
+            max_structure=ms.structure,
+            hp_overflow=overflow,
+        )
+        attach_cascade(structure_result, mech)
+        new_structure = max(0, structure_result.structure_after)
+        cur["structure"] = new_structure
+        # HP resets to max on structure loss, then the overflow comes off that
+        cur["hp"] = max(0, ms.hp - overflow) if new_structure > 0 else 0
+    else:
+        cur["hp"] = max(0, raw_new_hp)
+
     storage.save_raw(guild_id, user_id, char.pilot.callsign, _json.dumps(data))
-    return old_hp, new_hp, ms.hp
+    return old_hp, cur["hp"], ms.hp, structure_result, mech
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -279,23 +295,41 @@ class HeatHPView(discord.ui.View):
 
         await interaction.response.defer()
 
+        # Set when the hit triggers a structure check (player or NPC target)
+        structure_result = None
+        structure_subject = None
+
         if self.target.kind == "npc":
-            old, new, maxhp, killed = _apply_hp_to_npc(
+            import utils.npc_storage as npc_storage
+            old, new, maxhp, killed, structure_result = _apply_hp_to_npc(
                 self.guild_id, self.channel_id,
                 self.target.npc_slug, self.hp_damage,
+            )
+            structure_subject = npc_storage.get_enemy(
+                self.guild_id, self.channel_id, self.target.npc_slug
             )
             bar = _progress_bar(new, maxhp)
             status = "**DESTROYED**" if killed else f"**{old} → {new}/{maxhp}**"
             field_val = f"`{bar}` {status}"
             if killed:
                 field_val += " — removed from play."
+            elif structure_result:
+                field_val += (
+                    f"\n**Structure Check triggered!** "
+                    f"({structure_result.result_name})"
+                )
 
         else: # player
-            old, new, maxhp = _apply_hp_to_player(
+            old, new, maxhp, structure_result, structure_subject = _apply_hp_to_player(
                 self.guild_id, self.target.player_user_id, self.hp_damage,
             )
             bar = _progress_bar(new, maxhp)
             field_val = f"`{bar}` **{old} → {new}/{maxhp}**"
+            if structure_result:
+                field_val += (
+                    f"\n**Structure Check triggered!** "
+                    f"({structure_result.result_name})"
+                )
 
         button.disabled = True
         button.label = f"{self.hp_damage} dmg applied"
@@ -305,6 +339,13 @@ class HeatHPView(discord.ui.View):
             field_val,
         )
         await interaction.edit_original_response(embed=self.embed, view=self)
+
+        # Post the structure-check result as its own embed
+        if structure_result and structure_subject is not None:
+            from cogs.encounter import _build_structure_embed
+            await interaction.followup.send(
+                embed=_build_structure_embed(structure_result, structure_subject)
+            )
 
     # ─────────────────────────────────────────────────────────────────────────
     # Row 0 — target Heat (NPC-only; players don't store heat externally yet)
@@ -367,7 +408,6 @@ class HeatHPView(discord.ui.View):
 
         structure_result: StructureResult | None = None
         if new_hp <= 0 and ms.current_structure > 0:
-            from cogs.use_helpers import _run_structure_check # lazy import avoids cycle
             structure_result = roll_structure_check(
                 structure_before=cur.get("structure", ms.structure),
                 max_structure=ms.structure,

@@ -501,7 +501,7 @@ class NpcActionView(discord.ui.View):
             cur = data["data"]["mechs"][0]["stats"]["current"]
             old_hp = cur.get("hp", ms.hp)
             new_hp = max(0, old_hp - self.hp_damage)
-            overflow = max(0, -new_hp)
+            overflow = max(0, self.hp_damage - old_hp)
 
             structure_result = None
             if new_hp <= 0 and cur.get("structure", ms.structure) > 0:
@@ -627,7 +627,7 @@ def _npc_apply_hp(
     s        = enemy.stats
     old_hp   = s.current_hp
     new_hp   = max(0, old_hp - damage)
-    overflow = max(0, -new_hp)   # damage past 0 HP
+    overflow = max(0, damage - old_hp)   # damage past 0 HP
 
     if new_hp <= 0 and s.current_structure > 0:
         if s.current_structure <= 1:
@@ -691,6 +691,58 @@ def _build_structure_embed(result, mech) -> discord.Embed:
         embed.add_field(
             name="HP Overflow",
             value=f"**{result.hp_overflow}** damage carries to next structure",
+            inline=True,
+        )
+    embed.add_field(name="Result", value=result.result_detail, inline=False)
+    if getattr(result, "nhp_present", False):
+        if result.cascade_triggered:
+            embed.add_field(
+                name="NHP Cascade",
+                value=f"d20: **{result.cascade_roll}** = 1 → **CASCADE!**",
+                inline=False,
+            )
+        else:
+            embed.add_field(
+                name="NHP Cascade",
+                value=f"d20: **{result.cascade_roll}** → No cascade.",
+                inline=False,
+            )
+    return embed
+
+
+# ── _build_stress_embed (used by !heat in character.py and the self-heat button in use.py) ──
+
+def _build_stress_embed(result, mech) -> discord.Embed:
+    """Reactor stress check embed — counterpart of _build_structure_embed."""
+    color = 0x1A1A1A if result.meltdown else (0xFF5252 if result.lowest == 1 else 0xFF9800)
+    embed = discord.Embed(
+        title=f"Stress Check — {result.result_name}",
+        color=color,
+    )
+    if result.dice_rolled:
+        dice_str = " ".join(
+            f"**{d}**" if d == result.lowest else str(d)
+            for d in result.dice_rolled
+        )
+        embed.add_field(
+            name=f"Rolled {len(result.dice_rolled)}d6 (lowest is worst)",
+            value=dice_str + f"\n→ Kept: **{result.lowest}**",
+            inline=False,
+        )
+    if result.stress_before > 0:
+        stress_pips = (
+            "█" * result.stress_after
+            + "░" * (result.stress_before - result.stress_after)
+        )
+        embed.add_field(
+            name="Stress",
+            value=f"`{stress_pips}` {result.stress_after}/{result.stress_before}",
+            inline=True,
+        )
+    if result.heat_overflow:
+        embed.add_field(
+            name="Heat Overflow",
+            value=f"**{result.heat_overflow}** heat carries over after the reset",
             inline=True,
         )
     embed.add_field(name="Result", value=result.result_detail, inline=False)
@@ -1174,9 +1226,9 @@ class EncounterCog(commands.Cog, name="Encounter"):
 
         # Compute effective damage to pass to _npc_apply_hp
         if is_relative:
-            # Negative delta = HP gain (heal); positive = reduce HP
-            effective_dmg = delta if delta > 0 else 0
-            heal_amount   = abs(delta) if delta < 0 else 0
+            # +N = HP gain (heal); -N = damage (same convention as !hp)
+            effective_dmg = -delta if delta < 0 else 0
+            heal_amount   = delta if delta > 0 else 0
         else:
             # Absolute set: compute damage from current
             target_hp     = max(0, min(s.hp, delta))

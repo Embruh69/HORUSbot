@@ -298,7 +298,7 @@ class CharacterCog(commands.Cog, name="Character"):
             mention_author=False,
         )
         if structure_result:
-            from cogs.use import _build_structure_embed
+            from cogs.encounter import _build_structure_embed
             await ctx.send(embed=_build_structure_embed(structure_result, mech))
 
     # ── !heat ─────────────────────────────────────────────────────────────────
@@ -374,7 +374,7 @@ class CharacterCog(commands.Cog, name="Character"):
             mention_author=False,
         )
         if stress_result:
-            from cogs.use import _build_stress_embed
+            from cogs.encounter import _build_stress_embed
             await ctx.send(embed=_build_stress_embed(stress_result, mech))
 
     # ── !fr / !fullrepair ─────────────────────────────────────────────────────
