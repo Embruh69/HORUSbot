@@ -12,6 +12,12 @@ characters
 
 The raw comp/con JSON is stored verbatim so we never lose data and can
 re-parse whenever the parser is updated.
+
+One exception: some comp/con exports (e.g. a freshly built pilot that was never
+opened in the combat view) carry every mech stat as 0 — max AND current. The
+stats are filled in by utils.parser.normalize_export_json when a character is
+saved, and again whenever an already-stored row is loaded, so the HP / heat /
+structure / stress commands always read real numbers out of raw_json.
 """
 from __future__ import annotations
 import json
@@ -21,7 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from utils.parser import LancerCharacter, parse_compcon_json
+from utils.parser import LancerCharacter, parse_compcon_json, normalize_export_json
 
 # ── config ────────────────────────────────────────────────────────────────────
 
@@ -59,10 +65,42 @@ def _create_tables(con: sqlite3.Connection) -> None:
     con.commit()
 
 
+def _fetch_raw(guild_id: int, user_id: int) -> Optional[str]:
+    """
+    Return the stored JSON for a character (or None).
+
+    If the stored export still has stats comp/con never computed (all zeros),
+    they are filled in first and the fixed JSON is written back, so characters
+    imported before this fix are repaired the first time they are loaded.
+    """
+    con = _conn()
+    row = con.execute(
+        "SELECT raw_json FROM characters WHERE guild_id=? AND user_id=?",
+        (guild_id, user_id),
+    ).fetchone()
+    if row is None:
+        return None
+
+    raw = row["raw_json"]
+    fixed = normalize_export_json(raw)
+    if fixed is not None:
+        con.execute(
+            "UPDATE characters SET raw_json=? WHERE guild_id=? AND user_id=?",
+            (fixed, guild_id, user_id),
+        )
+        con.commit()
+        raw = fixed
+    return raw
+
+
 # ── public API ────────────────────────────────────────────────────────────────
 
 def save(guild_id: int, user_id: int, char: LancerCharacter, raw_json: str) -> None:
     """Persist a character with its original raw JSON."""
+    fixed = normalize_export_json(raw_json)
+    if fixed is not None:
+        raw_json = fixed
+
     now = datetime.now(timezone.utc).isoformat()
     con = _conn()
     con.execute(
@@ -81,22 +119,15 @@ def save(guild_id: int, user_id: int, char: LancerCharacter, raw_json: str) -> N
 
 def load(guild_id: int, user_id: int) -> Optional[LancerCharacter]:
     """Load and parse a character; returns None if not found."""
-    row = _conn().execute(
-        "SELECT raw_json FROM characters WHERE guild_id=? AND user_id=?",
-        (guild_id, user_id),
-    ).fetchone()
-    if row is None:
+    raw = _fetch_raw(guild_id, user_id)
+    if raw is None:
         return None
-    return parse_compcon_json(row["raw_json"])
+    return parse_compcon_json(raw)
 
 
 def load_raw(guild_id: int, user_id: int) -> Optional[str]:
     """Return the raw JSON string for a character, or None."""
-    row = _conn().execute(
-        "SELECT raw_json FROM characters WHERE guild_id=? AND user_id=?",
-        (guild_id, user_id),
-    ).fetchone()
-    return row["raw_json"] if row else None
+    return _fetch_raw(guild_id, user_id)
 
 
 def save_raw(guild_id: int, user_id: int, callsign: str, raw_json: str) -> None:

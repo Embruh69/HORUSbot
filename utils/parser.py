@@ -9,11 +9,32 @@ Bug 1: Flex mount `extra` slots were not parsed — second weapon on a Flex
 Bug 2: Mech stats stored as all-zero when comp/con hasn't computed them yet.
        Stats are now computed from frameData.stats + mechSkills + grit when
        the stored max values are zero.
+Bug 3: The same exports also have an all-zero *current* block, so a mech
+       started at 0 HP and the `!hp` / `!heat` / `/action` code (which reads
+       current.structure / current.stress straight from the JSON) saw 0
+       structure and never rolled a structure check. normalize_export() now
+       writes the computed values into the JSON itself (max AND current), so
+       every reader sees real numbers. Pilot Grit is filled in the same way.
+       Also: current structure / stress of 0 are now shown as 0 (a destroyed
+       mech) instead of being mistaken for "missing" and shown as full.
 """
 from __future__ import annotations
+import copy
 import json
 from dataclasses import dataclass, field
 from typing import Optional
+
+
+# Stats that are never 0 on a mech whose stats comp/con has actually computed.
+_KEY_MECH_STATS = ("hp", "structure", "stress", "evasion", "edef")
+
+
+def _grit_for_level(level: int) -> int:
+    """
+    Lancer: Grit is half the pilot's level, rounded up
+    (LL1-2 → 1, LL3-4 → 2, LL5-6 → 3 … LL12 → 6). LL0 is treated as 1.
+    """
+    return max(1, -(-level // 2))
 
 
 # ─── Pilot ────────────────────────────────────────────────────────────────────
@@ -358,8 +379,7 @@ def _parse_mech_stats(
     cu = raw.get("current", {})
 
     # If all stored max stats are zero, compute from frameData
-    key_stats = ("hp", "structure", "stress", "evasion", "edef")
-    all_zero = all((mx.get(k) or 0) == 0 for k in key_stats)
+    all_zero = all((mx.get(k) or 0) == 0 for k in _KEY_MECH_STATS)
 
     if all_zero and frame_stats:
         mx = _compute_mech_stats(mx, frame_stats, hull, agility, systems, engineering, grit)
@@ -372,6 +392,11 @@ def _parse_mech_stats(
 
     def m(key, default=0):
         return mx.get(key, default) or default
+
+    # Structure / stress can legitimately be 0 (destroyed mech, reactor
+    # meltdown) — only fall back to max when the key is missing altogether.
+    def c_or_max(key):
+        return c(key) if cu.get(key) is not None else m(key, 1)
 
     return MechStats(
         hp=m("hp"),
@@ -389,8 +414,8 @@ def _parse_mech_stats(
         size=m("size", 1),
         current_hp=c("hp"),
         current_heat=c("heat"),
-        current_structure=c("structure") or m("structure", 1),
-        current_stress=c("stress") or m("stress", 1),
+        current_structure=c_or_max("structure"),
+        current_stress=c_or_max("stress"),
     )
 
 
@@ -511,6 +536,83 @@ def _parse_pilot_stats(raw: dict, mech_skills: list) -> PilotStats:
     )
 
 
+# ─── Normalisation of uncomputed exports ──────────────────────────────────────
+
+def normalize_export(data: dict) -> bool:
+    """
+    Fill in stats that comp/con exported as zeros because it never computed
+    them (a pilot that was never opened in the combat view). Edits `data` in
+    place and returns True if anything changed.
+
+    • Pilot: Grit is missing/0 → set from the pilot's level. Grit is added to
+      every attack roll, so a missing value silently under-rolls.
+    • Each mech whose stats.max is all zeros: the max block is filled from
+      frameData.stats + the pilot's HASE skills + Grit, and the *current* block
+      is brought up to match — full HP, full Structure, full Stress. Heat stays
+      at 0. Only zero/missing current values are touched, so any damage already
+      recorded is kept.
+
+    Once the max block is populated this is a no-op, which is what lets a
+    legitimate 0 later on (destroyed mech, reactor meltdown) stay 0.
+    """
+    pilot_data = data.get("data")
+    if not isinstance(pilot_data, dict):
+        return False
+
+    changed = False
+    grit = _grit_for_level(pilot_data.get("level", 0))
+    mech_skills = pilot_data.get("mechSkills", [0, 0, 0, 0])
+    hull, agi, sys_sk, eng = (mech_skills + [0, 0, 0, 0])[:4]
+
+    # ── Pilot grit ────────────────────────────────────────────────────────────
+    pstats = pilot_data.get("stats")
+    if isinstance(pstats, dict):
+        for block_name in ("max", "current"):
+            block = pstats.get(block_name)
+            if isinstance(block, dict) and not block.get("grit"):
+                block["grit"] = grit
+                changed = True
+
+    # ── Mechs ─────────────────────────────────────────────────────────────────
+    for mech in pilot_data.get("mechs", []):
+        frame_stats = (mech.get("frameData") or {}).get("stats")
+        stats = mech.get("stats")
+        if not frame_stats or not isinstance(stats, dict):
+            continue
+
+        mx = stats.setdefault("max", {})
+        cu = stats.setdefault("current", {})
+        if any(mx.get(k) for k in _KEY_MECH_STATS):
+            continue   # comp/con already computed this one
+
+        computed = _compute_mech_stats(mx, frame_stats, hull, agi, sys_sk, eng, grit)
+        if not any(computed.get(k) for k in _KEY_MECH_STATS):
+            continue   # frame data has nothing to compute from
+
+        mx.update(computed)
+        for key in ("hp", "structure", "stress"):
+            if not cu.get(key):
+                cu[key] = computed[key]
+        changed = True
+
+    return changed
+
+
+def normalize_export_json(raw: str | bytes) -> Optional[str]:
+    """
+    String version of normalize_export for the storage layer.
+    Returns the fixed JSON text, or None if nothing needed fixing
+    (or the text isn't a usable export).
+    """
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    if not isinstance(data, dict) or not normalize_export(data):
+        return None
+    return json.dumps(data)
+
+
 # ─── Main entry point ─────────────────────────────────────────────────────────
 
 def parse_compcon_json(raw: str | bytes | dict) -> LancerCharacter:
@@ -524,7 +626,7 @@ def parse_compcon_json(raw: str | bytes | dict) -> LancerCharacter:
         except json.JSONDecodeError as e:
             raise ValueError(f"Invalid JSON: {e}") from e
     else:
-        data = raw
+        data = copy.deepcopy(raw)   # normalising below must not touch the caller's dict
 
     export_type = data.get("EXPORT_TYPE", "")
     if export_type != "Save Pilot":
@@ -532,6 +634,9 @@ def parse_compcon_json(raw: str | bytes | dict) -> LancerCharacter:
             f"Expected EXPORT_TYPE 'Save Pilot', got '{export_type}'.\n"
             "Export your pilot from comp/con using **Export -> Save Pilot**."
         )
+
+    # Fill in stats comp/con left as zeros (see normalize_export)
+    normalize_export(data)
 
     pilot_data = data.get("data", {})
 
@@ -583,7 +688,7 @@ def parse_compcon_json(raw: str | bytes | dict) -> LancerCharacter:
 
     # Build pilot_skills dict for mech stat computation
     level     = pilot_data.get("level", 0)
-    grit      = (level // 2) + 1 if level > 0 else 1
+    grit      = _grit_for_level(level)
     hull, agi, sys_sk, eng = (mech_skills + [0, 0, 0, 0])[:4]
     pilot_skills_dict = dict(
         hull=hull, agility=agi, systems=sys_sk,
